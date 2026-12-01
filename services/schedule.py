@@ -112,15 +112,25 @@ async def fetch_schedule(group: str, date_from: date, date_to: date) -> dict:
     return data
 
 
-def format_schedule(data: dict, group: str, date_from: date, date_to: date) -> str:
-    """Format the semester grid for the requested dates."""
+def format_schedule(
+    data: dict,
+    group: str,
+    date_from: date,
+    date_to: date,
+    teacher_query: str | None = None,
+) -> str:
+    """Format the semester grid for the requested dates and optional teacher."""
     group_data = data.get("group") or {}
     times = EVENING_LESSON_TIMES if group_data.get("evening") else DAYTIME_LESSON_TIMES
     grid = data.get("grid") or {}
-    lines = [f"📅 Расписание группы {group}"]
+    title = f"📅 Расписание группы {group}"
+    if teacher_query:
+        title += f"\nПреподаватель: {_escape(teacher_query)}"
+    lines = [title]
 
     current_date = date_from
     now = datetime.now(MOSCOW_TZ)
+    found_teacher_lesson = False
 
     while current_date <= date_to:
         day_number = current_date.weekday() + 1
@@ -139,6 +149,8 @@ def format_schedule(data: dict, group: str, date_from: date, date_to: date) -> s
             for lesson in entries:
                 if not isinstance(lesson, dict) or not _lesson_is_active(lesson, current_date):
                     continue
+                if teacher_query and not _teacher_matches(lesson, teacher_query):
+                    continue
 
                 # In the default today-and-tomorrow view, hide lessons
                 # that have already ended today.
@@ -153,12 +165,12 @@ def format_schedule(data: dict, group: str, date_from: date, date_to: date) -> s
 
         day_lessons.sort(key=lambda item: item[0])
 
-        # If today's classes are over (or there are none), show tomorrow only.
         if day_lessons:
-            day_title = f"{current_date:%d.%m.%Y} ({WEEKDAYS[current_date.weekday()]})"
-            lines.append(f"\n<b>{day_title}</b>")
+            day_title = f"\n<b>{current_date:%d.%m.%Y} ({WEEKDAYS[current_date.weekday()]})</b>"
+            lines.append(day_title)
 
             for pair_number, lesson in day_lessons:
+                found_teacher_lesson = True
                 start, end = times.get(pair_number, ("—", "—"))
                 subject = _escape(lesson.get("sbj") or "Название не указано")
                 lesson_type = _escape(lesson.get("type") or "")
@@ -176,9 +188,43 @@ def format_schedule(data: dict, group: str, date_from: date, date_to: date) -> s
         current_date += timedelta(days=1)
 
     if len(lines) == 1:
-        lines.append("На сегодня и завтра занятий нет.")
+        if teacher_query:
+            lines.append(f"В выбранный период занятий преподавателя «{_escape(teacher_query)}» не найдено.")
+        else:
+            lines.append("На выбранный период занятий нет.")
 
     return "\n".join(lines)
+
+
+def _teacher_matches(lesson: dict, query: str) -> bool:
+    names = _get_teachers(lesson)
+    query_tokens = _name_tokens(query)
+    if not query_tokens:
+        return False
+
+    for name in names:
+        name_tokens = _name_tokens(name)
+        if all(
+            any(_tokens_match(token, candidate) for candidate in name_tokens)
+            for token in query_tokens
+        ):
+            return True
+    return False
+
+
+def _name_tokens(value: str) -> list[str]:
+    value = value.lower().replace("ё", "е")
+    return [token for token in re.findall(r"[а-яa-z-]+", value) if len(token) >= 3]
+
+
+def _tokens_match(first: str, second: str) -> bool:
+    # Prefix matching tolerates common Russian surname case endings:
+    # "Джунковского" matches "Джунковский".
+    if first == second:
+        return True
+    if min(len(first), len(second)) >= 7:
+        return first[:7] == second[:7]
+    return first.startswith(second) or second.startswith(first)
 
 
 def _lesson_is_active(lesson: dict, target_date: date) -> bool:
