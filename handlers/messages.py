@@ -61,7 +61,8 @@ async def _reply_with_schedule(message: Message, group: str, text: str) -> None:
     try:
         date_from, date_to = _extract_dates(text)
         data = await fetch_schedule(group, date_from, date_to)
-        await message.answer(format_schedule(data, group), parse_mode="HTML")
+        answer = format_schedule(data, group, date_from, date_to)
+        await message.answer(answer, parse_mode="HTML")
     except ScheduleError as error:
         await message.answer(str(error))
 
@@ -91,8 +92,6 @@ async def handle_text_message(message: Message) -> None:
         await _reply_with_schedule(message, parts[1], text)
         return
 
-    # If the user replies with only a group number after being asked for it,
-    # treat that message as the answer to the pending schedule question.
     if chat_id in WAITING_FOR_GROUP and re.fullmatch(r"\d{3}-\d{3}", text):
         WAITING_FOR_GROUP.discard(chat_id)
         await _reply_with_schedule(message, text, text)
