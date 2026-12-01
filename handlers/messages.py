@@ -1,5 +1,6 @@
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from aiogram import Router
 from aiogram.types import Message
@@ -18,6 +19,7 @@ GROUP_PATTERN = re.compile(r"\b(\d{3}-\d{3})\b")
 ISO_DATE_PATTERN = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 RU_DATE_PATTERN = re.compile(r"\b(\d{2}\.\d{2}\.20\d{2})\b")
 SCHEDULE_WORDS = ("расписан", "пары", "занятия", "занятий", "уроки")
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 
 
 def _extract_dates(text: str) -> tuple[date, date]:
@@ -29,7 +31,7 @@ def _extract_dates(text: str) -> tuple[date, date]:
         try:
             parsed = [
                 date.fromisoformat(value) if "-" in value
-                else date.strptime(value, "%d.%m.%Y")
+                else datetime.strptime(value, "%d.%m.%Y").date()
                 for value in values[:2]
             ]
         except ValueError as error:
@@ -38,14 +40,14 @@ def _extract_dates(text: str) -> tuple[date, date]:
 
     lowered = text.lower()
     if "завтра" in lowered:
-        start = date.today() + timedelta(days=1)
+        start = datetime.now(MOSCOW_TZ).date() + timedelta(days=1)
         return start, start
     if "сегодня" in lowered:
-        start = date.today()
+        start = datetime.now(MOSCOW_TZ).date()
         return start, start
 
     if "следующ" in lowered and "недел" in lowered:
-        today = date.today()
+        today = datetime.now(MOSCOW_TZ).date()
         next_monday = today + timedelta(days=(7 - today.weekday()))
         return next_monday, next_monday + timedelta(days=6)
 
