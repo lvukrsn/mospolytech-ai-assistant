@@ -1,47 +1,59 @@
+import html
 import logging
+import re
+import time
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
 
 
-MOSRASP_API_URL = "https://mosrasp.ru/api/groups/{group}/timeline"
-# MosRasp uses the same value as its client-side "buster" in the v parameter.
-# Update this value if the website publishes a new client version.
-MOSRASP_BUSTER = "d98d2a35c4bc"
+SCHEDULE_URL = "https://rasp.dmami.ru/site/group"
+SCHEDULE_PAGE_URL = "https://rasp.dmami.ru/site/group?group={group}&session=0"
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 MAX_RANGE_DAYS = 7
+CACHE_TTL_SECONDS = 15 * 60
 logger = logging.getLogger(__name__)
 
 WEEKDAYS = (
-    "понедельник",
-    "вторник",
-    "среда",
-    "четверг",
-    "пятница",
-    "суббота",
-    "воскресенье",
+    "понедельник", "вторник", "среда", "четверг",
+    "пятница", "суббота", "воскресенье",
 )
+
+DAYTIME_LESSON_TIMES = {
+    1: ("09:00", "10:30"),
+    2: ("10:40", "12:10"),
+    3: ("12:20", "13:50"),
+    4: ("14:30", "16:00"),
+    5: ("16:10", "17:40"),
+    6: ("17:50", "19:20"),
+    7: ("19:30", "21:00"),
+}
+EVENING_LESSON_TIMES = {
+    **DAYTIME_LESSON_TIMES,
+    6: ("18:20", "19:40"),
+    7: ("19:50", "21:10"),
+}
+
+# Cache the semester grid to avoid repeatedly requesting the same group.
+_schedule_cache: dict[str, tuple[float, dict]] = {}
 
 
 class ScheduleError(Exception):
-    """Raised when MosRasp schedule data cannot be retrieved or understood."""
+    """Raised when timetable data cannot be retrieved or understood."""
 
 
 async def fetch_schedule(group: str, date_from: date, date_to: date) -> dict:
-    """Fetch a group's schedule from the MosRasp timeline endpoint."""
+    """Fetch and cache a group's semester timetable from rasp.dmami.ru."""
     if date_to < date_from:
         raise ScheduleError("Дата окончания периода не может быть раньше даты начала.")
-
     if (date_to - date_from).days + 1 > MAX_RANGE_DAYS:
         raise ScheduleError(f"За один запрос можно получить не более {MAX_RANGE_DAYS} дней.")
 
-    url = MOSRASP_API_URL.format(group=group)
-    params = {
-        "from": date_from.isoformat(),
-        "to": date_to.isoformat(),
-        "v": MOSRASP_BUSTER,
-    }
+    cached = _schedule_cache.get(group)
+    now = time.monotonic()
+    if cached and now - cached[0] < CACHE_TTL_SECONDS:
+        return cached[1]
 
     try:
         async with httpx.AsyncClient(
@@ -49,115 +61,161 @@ async def fetch_schedule(group: str, date_from: date, date_to: date) -> dict:
             headers={
                 "User-Agent": "Mozilla/5.0 (compatible; MosPolytech-AI-Assistant/1.0)",
                 "Accept": "application/json, text/plain, */*",
-                "Referer": "https://mosrasp.ru/",
+                "Referer": "https://rasp.dmami.ru/",
             },
         ) as client:
-            response = await client.get(url, params=params)
+            response = await client.get(
+                SCHEDULE_URL,
+                params={"group": group, "session": 0},
+            )
             response.raise_for_status()
             data = response.json()
     except httpx.HTTPStatusError as error:
         status = error.response.status_code
-        logger.warning(
-            "MosRasp returned HTTP %s for group %s (%s to %s)",
-            status, group, date_from, date_to,
-        )
+        logger.warning("rasp.dmami.ru returned HTTP %s for group %s", status, group)
         if status == 404:
-            raise ScheduleError(f"Группа {group} не найдена в MosRasp.") from error
+            raise ScheduleError(f"Группа {group} не найдена в расписании.") from error
         raise ScheduleError(
-            f"MosRasp вернул ошибку HTTP {status}. Попробуй позже."
+            f"Сервис расписания вернул ошибку HTTP {status}. Попробуй позже."
         ) from error
     except httpx.TimeoutException as error:
-        logger.warning("MosRasp request timed out for group %s", group)
+        logger.warning("Timetable request timed out for group %s", group)
         raise ScheduleError(
-            "MosRasp не ответил вовремя. Попробуй повторить запрос."
+            "Сервис расписания не ответил вовремя. Попробуй повторить запрос."
         ) from error
     except (httpx.HTTPError, ValueError) as error:
-        logger.exception("Could not retrieve schedule from MosRasp for group %s", group)
+        logger.exception("Could not retrieve timetable for group %s", group)
         raise ScheduleError(
-            "Не удалось связаться с MosRasp или разобрать его ответ. "
-            "Подробности есть в консоли, где запущен бот."
+            "Не удалось связаться с сервисом расписания или разобрать его ответ."
         ) from error
 
-    if not isinstance(data, dict) or not isinstance(data.get("days"), list):
-        logger.error("Unexpected MosRasp response for group %s: %r", group, data)
-        raise ScheduleError("MosRasp вернул ответ в неожиданном формате.")
+    if not isinstance(data, dict) or data.get("status") != "ok":
+        logger.error("Unexpected timetable response for group %s: %r", group, data)
+        raise ScheduleError(
+            f"Не удалось получить расписание группы {group}. "
+            "Проверь номер группы и попробуй позже."
+        )
 
+    grid = data.get("grid")
+    group_data = data.get("group")
+    if not isinstance(grid, dict) or not isinstance(group_data, dict):
+        logger.error("Timetable response has no grid/group for %s", group)
+        raise ScheduleError("Сервис расписания вернул данные в неожиданном формате.")
+
+    actual_group = str(group_data.get("title", "")).strip()
+    if actual_group and actual_group != group:
+        raise ScheduleError(
+            f"Сервис вернул расписание группы {actual_group}, а не {group}."
+        )
+
+    _schedule_cache[group] = (now, data)
     return data
 
 
-def format_schedule(data: dict, group: str) -> str:
-    """Convert MosRasp timeline JSON into a readable Telegram message."""
+def format_schedule(data: dict, group: str, date_from: date, date_to: date) -> str:
+    """Format the semester grid for the requested dates."""
+    group_data = data.get("group") or {}
+    times = EVENING_LESSON_TIMES if group_data.get("evening") else DAYTIME_LESSON_TIMES
+    grid = data.get("grid") or {}
     lines = [f"📅 Расписание группы {group}"]
 
-    for day in data["days"]:
-        day_date = date.fromisoformat(day["date"])
-        day_title = f"{day_date:%d.%m.%Y} ({WEEKDAYS[day_date.weekday()]})"
-        lessons = [
-            item for item in day.get("items", [])
-            if item.get("type") == "lesson"
-        ]
-
+    current_date = date_from
+    while current_date <= date_to:
+        day_number = current_date.weekday() + 1
+        day_title = f"{current_date:%d.%m.%Y} ({WEEKDAYS[current_date.weekday()]})"
         lines.append(f"\n<b>{day_title}</b>")
 
-        if not lessons:
+        day_grid = grid.get(str(day_number), {})
+        if not isinstance(day_grid, dict):
+            day_grid = {}
+
+        day_lessons = []
+        for pair, entries in day_grid.items():
+            try:
+                pair_number = int(pair)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(entries, list):
+                continue
+            for lesson in entries:
+                if isinstance(lesson, dict) and _lesson_is_active(lesson, current_date):
+                    day_lessons.append((pair_number, lesson))
+
+        day_lessons.sort(key=lambda item: item[0])
+        if not day_lessons:
             lines.append("Занятий нет.")
-            continue
+        else:
+            for pair_number, lesson in day_lessons:
+                start, end = times.get(pair_number, ("—", "—"))
+                subject = _escape(lesson.get("sbj") or "Название не указано")
+                lesson_type = _escape(lesson.get("type") or "")
+                lines.append(f"\n<b>{start}–{end}</b> · {subject}")
+                if lesson_type:
+                    lines.append(lesson_type)
 
-        for lesson in sorted(lessons, key=lambda item: item.get("start", "")):
-            start = _format_time(lesson.get("start"))
-            end = _format_time(lesson.get("end"))
-            subject = _escape(lesson.get("subject") or "Название не указано")
-            kind = _escape(lesson.get("kind") or "")
-
-            lines.append(f"\n<b>{start}–{end}</b> · {subject}")
-            if kind:
-                lines.append(kind)
-
-            if lesson.get("is_online"):
-                lines.append("🌐 Онлайн")
-            else:
-                campus = (lesson.get("campus") or {}).get("title")
-                rooms = [
-                    room.get("name")
-                    for room in lesson.get("rooms", [])
-                    if room.get("name")
-                ]
-                place = ", ".join(filter(None, [campus, ", ".join(rooms)]))
+                place = _get_place(lesson)
                 if place:
                     lines.append(f"📍 {_escape(place)}")
+                teachers = _get_teachers(lesson)
+                if teachers:
+                    lines.append("👤 " + _escape(", ".join(teachers)))
 
-            teachers = [
-                teacher.get("name")
-                for teacher in lesson.get("teachers", [])
-                if teacher.get("name")
-            ]
-            if teachers:
-                lines.append("👤 " + _escape(", ".join(teachers)))
+        current_date += timedelta(days=1)
 
-            for link in lesson.get("links", []):
-                if link.get("url") and link.get("text"):
-                    lines.append(f"{_escape(link['text'])}: {link['url']}")
-
-    lines.append("\nИсточник: mosrasp.ru")
+    source_url = SCHEDULE_PAGE_URL.format(group=group)
+    lines.append(f'\nИсточник: <a href="{source_url}">rasp.dmami.ru</a>')
     return "\n".join(lines)
 
 
-def _format_time(value: str | None) -> str:
-    if not value:
-        return "—"
+def _lesson_is_active(lesson: dict, target_date: date) -> bool:
     try:
-        return datetime.fromisoformat(value).strftime("%H:%M")
-    except ValueError:
-        return "—"
+        date_from = date.fromisoformat(lesson["df"])
+        date_to = date.fromisoformat(lesson["dt"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return date_from <= target_date <= date_to
+
+
+def _get_teachers(lesson: dict) -> list[str]:
+    teachers = lesson.get("teachers") or []
+    names = [
+        item.get("name")
+        for item in teachers
+        if isinstance(item, dict) and item.get("name")
+    ]
+    if names:
+        return names
+    teacher = lesson.get("teacher")
+    return [str(teacher)] if teacher else []
+
+
+def _get_place(lesson: dict) -> str:
+    rooms = lesson.get("shortRooms") or []
+    room_names = [str(room).strip() for room in rooms if str(room).strip()]
+
+    if not room_names:
+        for room in lesson.get("auditories") or []:
+            if isinstance(room, dict) and room.get("title"):
+                title = re.sub(r"<[^>]*>", "", str(room["title"]))
+                title = html.unescape(title).strip()
+                if title:
+                    room_names.append(title)
+
+    location = str(lesson.get("location") or "").strip()
+    if room_names and location and location not in room_names:
+        return f"{location}, {', '.join(room_names)}"
+    if room_names:
+        return ", ".join(room_names)
+    return location
 
 
 def _escape(value: str) -> str:
-    """Escape text for Telegram HTML parse mode."""
     return (
         str(value)
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
+        .replace('"', "&quot;")
     )
 
 
