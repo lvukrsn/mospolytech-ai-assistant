@@ -120,11 +120,10 @@ def format_schedule(data: dict, group: str, date_from: date, date_to: date) -> s
     lines = [f"📅 Расписание группы {group}"]
 
     current_date = date_from
+    now = datetime.now(MOSCOW_TZ)
+
     while current_date <= date_to:
         day_number = current_date.weekday() + 1
-        day_title = f"{current_date:%d.%m.%Y} ({WEEKDAYS[current_date.weekday()]})"
-        lines.append(f"\n<b>{day_title}</b>")
-
         day_grid = grid.get(str(day_number), {})
         if not isinstance(day_grid, dict):
             day_grid = {}
@@ -138,13 +137,27 @@ def format_schedule(data: dict, group: str, date_from: date, date_to: date) -> s
             if not isinstance(entries, list):
                 continue
             for lesson in entries:
-                if isinstance(lesson, dict) and _lesson_is_active(lesson, current_date):
-                    day_lessons.append((pair_number, lesson))
+                if not isinstance(lesson, dict) or not _lesson_is_active(lesson, current_date):
+                    continue
+
+                # In the default today-and-tomorrow view, hide lessons
+                # that have already ended today.
+                if current_date == now.date() and date_from < date_to:
+                    _, end = times.get(pair_number, ("", ""))
+                    if end:
+                        lesson_end = datetime.strptime(end, "%H:%M").time()
+                        if lesson_end <= now.time():
+                            continue
+
+                day_lessons.append((pair_number, lesson))
 
         day_lessons.sort(key=lambda item: item[0])
-        if not day_lessons:
-            lines.append("Занятий нет.")
-        else:
+
+        # If today's classes are over (or there are none), show tomorrow only.
+        if day_lessons:
+            day_title = f"{current_date:%d.%m.%Y} ({WEEKDAYS[current_date.weekday()]})"
+            lines.append(f"\n<b>{day_title}</b>")
+
             for pair_number, lesson in day_lessons:
                 start, end = times.get(pair_number, ("—", "—"))
                 subject = _escape(lesson.get("sbj") or "Название не указано")
@@ -162,8 +175,9 @@ def format_schedule(data: dict, group: str, date_from: date, date_to: date) -> s
 
         current_date += timedelta(days=1)
 
-    source_url = SCHEDULE_PAGE_URL.format(group=group)
-    lines.append(f'\nИсточник: <a href="{source_url}">rasp.dmami.ru</a>')
+    if len(lines) == 1:
+        lines.append("На сегодня и завтра занятий нет.")
+
     return "\n".join(lines)
 
 
@@ -220,5 +234,6 @@ def _escape(value: str) -> str:
 
 
 def default_date_range() -> tuple[date, date]:
+    """Return today and tomorrow for the compact default timetable view."""
     today = datetime.now(MOSCOW_TZ).date()
-    return today, today + timedelta(days=6)
+    return today, today + timedelta(days=1)
