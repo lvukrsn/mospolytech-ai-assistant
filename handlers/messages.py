@@ -72,10 +72,7 @@ async def handle_text_message(message: Message) -> None:
     text = message.text.strip()
     lowered = text.lower()
     group_match = GROUP_PATTERN.search(text)
-
-    if group_match and any(word in lowered for word in SCHEDULE_WORDS):
-        await _reply_with_schedule(message, group_match.group(1), text)
-        return
+    is_schedule_request = any(word in lowered for word in SCHEDULE_WORDS)
 
     if lowered.startswith("/schedule"):
         parts = text.split()
@@ -86,6 +83,16 @@ async def handle_text_message(message: Message) -> None:
             )
             return
         await _reply_with_schedule(message, parts[1], text)
+        return
+
+    if is_schedule_request:
+        if group_match:
+            await _reply_with_schedule(message, group_match.group(1), text)
+        else:
+            await message.answer(
+                "Конечно! Напиши номер группы, например 261-324, "
+                "и я покажу её расписание."
+            )
         return
 
     answer = await answer_question(text)
