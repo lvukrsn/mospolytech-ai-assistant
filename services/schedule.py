@@ -6,7 +6,7 @@ import httpx
 
 MOSRASP_API_URL = "https://mosrasp.ru/api/groups/{group}/timeline"
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
-MAX_RANGE_DAYS = 31
+MAX_RANGE_DAYS = 7
 
 WEEKDAYS = (
     "понедельник",
