@@ -21,6 +21,9 @@ RU_DATE_PATTERN = re.compile(r"\b(\d{2}\.\d{2}\.20\d{2})\b")
 SCHEDULE_WORDS = ("расписан", "пары", "занятия", "занятий", "уроки")
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 
+# Chats where the bot has just asked the user to provide a group number.
+WAITING_FOR_GROUP: set[int] = set()
+
 
 def _extract_dates(text: str) -> tuple[date, date]:
     values = ISO_DATE_PATTERN.findall(text)
@@ -73,22 +76,34 @@ async def handle_text_message(message: Message) -> None:
     lowered = text.lower()
     group_match = GROUP_PATTERN.search(text)
     is_schedule_request = any(word in lowered for word in SCHEDULE_WORDS)
+    chat_id = message.chat.id
 
     if lowered.startswith("/schedule"):
+        WAITING_FOR_GROUP.discard(chat_id)
         parts = text.split()
         if len(parts) < 2 or not GROUP_PATTERN.fullmatch(parts[1]):
+            WAITING_FOR_GROUP.add(chat_id)
             await message.answer(
-                "Укажи группу: /schedule 261-324\n"
+                "Укажи группу, например 261-324. "
                 "Можно добавить даты: /schedule 261-324 2026-12-14 2026-12-20"
             )
             return
         await _reply_with_schedule(message, parts[1], text)
         return
 
+    # If the user replies with only a group number after being asked for it,
+    # treat that message as the answer to the pending schedule question.
+    if chat_id in WAITING_FOR_GROUP and re.fullmatch(r"\d{3}-\d{3}", text):
+        WAITING_FOR_GROUP.discard(chat_id)
+        await _reply_with_schedule(message, text, text)
+        return
+
     if is_schedule_request:
         if group_match:
+            WAITING_FOR_GROUP.discard(chat_id)
             await _reply_with_schedule(message, group_match.group(1), text)
         else:
+            WAITING_FOR_GROUP.add(chat_id)
             await message.answer(
                 "Конечно! Напиши номер группы, например 261-324, "
                 "и я покажу её расписание."
