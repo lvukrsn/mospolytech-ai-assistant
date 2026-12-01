@@ -28,7 +28,7 @@ Telegram-ассистент для помощи первокурсникам М�
    Windows PowerShell:
 
    ```powershell
-   .venv\\Scripts\\Activate.ps1
+   .venv\Scripts\Activate.ps1
    ```
 
 2. Установите зависимости:
