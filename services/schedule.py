@@ -1,3 +1,4 @@
+import logging
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -7,6 +8,7 @@ import httpx
 MOSRASP_API_URL = "https://mosrasp.ru/api/groups/{group}/timeline"
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 MAX_RANGE_DAYS = 7
+logger = logging.getLogger(__name__)
 
 WEEKDAYS = (
     "понедельник",
@@ -39,22 +41,41 @@ async def fetch_schedule(group: str, date_from: date, date_to: date) -> dict:
 
     try:
         async with httpx.AsyncClient(
-            timeout=15.0,
-            headers={"User-Agent": "MosPolytech-AI-Assistant/1.0"},
+            timeout=20.0,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; MosPolytech-AI-Assistant/1.0)",
+                "Accept": "application/json, text/plain, */*",
+                "Referer": "https://mosrasp.ru/",
+            },
         ) as client:
             response = await client.get(url, params=params)
-            if response.status_code == 404:
-                raise ScheduleError(f"Группа {group} не найдена в MosRasp.")
             response.raise_for_status()
             data = response.json()
-    except ScheduleError:
-        raise
-    except (httpx.HTTPError, ValueError) as error:
+    except httpx.HTTPStatusError as error:
+        status = error.response.status_code
+        logger.warning(
+            "MosRasp returned HTTP %s for group %s (%s to %s)",
+            status, group, date_from, date_to,
+        )
+        if status == 404:
+            raise ScheduleError(f"Группа {group} не найдена в MosRasp.") from error
         raise ScheduleError(
-            "Не удалось получить расписание из MosRasp. Попробуй немного позже."
+            f"MosRasp вернул ошибку HTTP {status}. Попробуй позже."
+        ) from error
+    except httpx.TimeoutException as error:
+        logger.warning("MosRasp request timed out for group %s", group)
+        raise ScheduleError(
+            "MosRasp не ответил вовремя. Попробуй повторить запрос."
+        ) from error
+    except (httpx.HTTPError, ValueError) as error:
+        logger.exception("Could not retrieve schedule from MosRasp for group %s", group)
+        raise ScheduleError(
+            "Не удалось связаться с MosRasp или разобрать его ответ. "
+            "Подробности есть в консоли, где запущен бот."
         ) from error
 
     if not isinstance(data, dict) or not isinstance(data.get("days"), list):
+        logger.error("Unexpected MosRasp response for group %s: %r", group, data)
         raise ScheduleError("MosRasp вернул ответ в неожиданном формате.")
 
     return data
