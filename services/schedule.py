@@ -6,6 +6,9 @@ import httpx
 
 
 MOSRASP_API_URL = "https://mosrasp.ru/api/groups/{group}/timeline"
+# MosRasp uses the same value as its client-side "buster" in the v parameter.
+# Update this value if the website publishes a new client version.
+MOSRASP_BUSTER = "d98d2a35c4bc"
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 MAX_RANGE_DAYS = 7
 logger = logging.getLogger(__name__)
@@ -37,6 +40,7 @@ async def fetch_schedule(group: str, date_from: date, date_to: date) -> dict:
     params = {
         "from": date_from.isoformat(),
         "to": date_to.isoformat(),
+        "v": MOSRASP_BUSTER,
     }
 
     try:
