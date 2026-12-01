@@ -1,0 +1,141 @@
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+
+
+MOSRASP_API_URL = "https://mosrasp.ru/api/groups/{group}/timeline"
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+MAX_RANGE_DAYS = 31
+
+WEEKDAYS = (
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+)
+
+
+class ScheduleError(Exception):
+    """Raised when MosRasp schedule data cannot be retrieved or understood."""
+
+
+async def fetch_schedule(group: str, date_from: date, date_to: date) -> dict:
+    """Fetch a group's schedule from the MosRasp timeline endpoint."""
+    if date_to < date_from:
+        raise ScheduleError("Дата окончания периода не может быть раньше даты начала.")
+
+    if (date_to - date_from).days + 1 > MAX_RANGE_DAYS:
+        raise ScheduleError(f"За один запрос можно получить не более {MAX_RANGE_DAYS} дней.")
+
+    url = MOSRASP_API_URL.format(group=group)
+    params = {
+        "from": date_from.isoformat(),
+        "to": date_to.isoformat(),
+    }
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            headers={"User-Agent": "MosPolytech-AI-Assistant/1.0"},
+        ) as client:
+            response = await client.get(url, params=params)
+            if response.status_code == 404:
+                raise ScheduleError(f"Группа {group} не найдена в MosRasp.")
+            response.raise_for_status()
+            data = response.json()
+    except ScheduleError:
+        raise
+    except (httpx.HTTPError, ValueError) as error:
+        raise ScheduleError(
+            "Не удалось получить расписание из MosRasp. Попробуй немного позже."
+        ) from error
+
+    if not isinstance(data, dict) or not isinstance(data.get("days"), list):
+        raise ScheduleError("MosRasp вернул ответ в неожиданном формате.")
+
+    return data
+
+
+def format_schedule(data: dict, group: str) -> str:
+    """Convert MosRasp timeline JSON into a readable Telegram message."""
+    lines = [f"📅 Расписание группы {group}"]
+
+    for day in data["days"]:
+        day_date = date.fromisoformat(day["date"])
+        day_title = f"{day_date:%d.%m.%Y} ({WEEKDAYS[day_date.weekday()]})"
+        lessons = [
+            item for item in day.get("items", [])
+            if item.get("type") == "lesson"
+        ]
+
+        lines.append(f"\n<b>{day_title}</b>")
+
+        if not lessons:
+            lines.append("Занятий нет.")
+            continue
+
+        for lesson in sorted(lessons, key=lambda item: item.get("start", "")):
+            start = _format_time(lesson.get("start"))
+            end = _format_time(lesson.get("end"))
+            subject = _escape(lesson.get("subject") or "Название не указано")
+            kind = _escape(lesson.get("kind") or "")
+
+            lines.append(f"\n<b>{start}–{end}</b> · {subject}")
+            if kind:
+                lines.append(kind)
+
+            if lesson.get("is_online"):
+                lines.append("🌐 Онлайн")
+            else:
+                campus = (lesson.get("campus") or {}).get("title")
+                rooms = [
+                    room.get("name")
+                    for room in lesson.get("rooms", [])
+                    if room.get("name")
+                ]
+                place = ", ".join(filter(None, [campus, ", ".join(rooms)]))
+                if place:
+                    lines.append(f"📍 {_escape(place)}")
+
+            teachers = [
+                teacher.get("name")
+                for teacher in lesson.get("teachers", [])
+                if teacher.get("name")
+            ]
+            if teachers:
+                lines.append("👤 " + _escape(", ".join(teachers)))
+
+            for link in lesson.get("links", []):
+                if link.get("url") and link.get("text"):
+                    lines.append(f"{_escape(link['text'])}: {link['url']}")
+
+    lines.append("\nИсточник: mosrasp.ru")
+    return "\n".join(lines)
+
+
+def _format_time(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        return datetime.fromisoformat(value).strftime("%H:%M")
+    except ValueError:
+        return "—"
+
+
+def _escape(value: str) -> str:
+    """Escape text for Telegram HTML parse mode."""
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def default_date_range() -> tuple[date, date]:
+    today = datetime.now(MOSCOW_TZ).date()
+    return today, today + timedelta(days=6)
